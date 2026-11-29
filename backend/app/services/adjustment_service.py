@@ -110,6 +110,19 @@ DILUTIVE = frozenset(
 )
 
 
+#: Everything a TWT49U 除權息 reference already prices in. A capital reduction is
+#: a separate event with its own published prices and stays outside.
+_INSIDE_THE_REFERENCE = frozenset(
+    {
+        CorporateActionType.CASH_DIVIDEND,
+        CorporateActionType.STOCK_DIVIDEND,
+        CorporateActionType.SPLIT,
+        CorporateActionType.REVERSE_SPLIT,
+        CorporateActionType.RIGHTS_ISSUE,
+    }
+)
+
+
 @dataclass(slots=True)
 class DayFactor:
     """One symbol's total price adjustment on one ex-date."""
@@ -123,6 +136,9 @@ class DayFactor:
     published: Decimal | None = None
     residual_bps: Decimal | None = None
     unresolved: list[str] = field(default_factory=list)
+    #: Set when the exchange's published ratio replaced a decomposition that
+    #: could not be resolved or did not reconcile — and why.
+    substituted: str | None = None
 
     @property
     def resolved(self) -> bool:
@@ -150,6 +166,7 @@ class DayFactor:
             ),
             "reconciled": self.reconciled,
             "unresolved": self.unresolved,
+            "substituted": self.substituted,
         }
 
 
@@ -169,6 +186,7 @@ class AdjustmentReport:
     unresolved: list[DayFactor]
     mismatched: list[DayFactor]
     rows_written: int
+    substituted: list[DayFactor] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -178,6 +196,7 @@ class AdjustmentReport:
             "events": self.events,
             "unresolved": [f.as_dict() for f in self.unresolved],
             "mismatched": [f.as_dict() for f in self.mismatched],
+            "substituted": [f.as_dict() for f in self.substituted],
             "rows_written": self.rows_written,
         }
 
@@ -313,7 +332,48 @@ class AdjustmentService:
         exchange itself put into the formula, and using it removes a whole class
         of disagreement that is really about which close was used rather than
         about the adjustment.
+
+        Where the event has gone ex and the exchange published its after-the-fact
+        reference (EX_RIGHTS_REFERENCE), a decomposition that cannot be resolved
+        or that disagrees with it beyond tolerance is replaced by the published
+        ratio, and the substitution is recorded (ADR-032). Measured 2026-11-29:
+        the forecast snapshot still lacked the subscription price for three
+        rights issues long after they went ex, and gave 2614 a stock ratio whose
+        factor missed the exchange's by 734 bps. The forecast describes an event
+        before it happens; the reference is what the exchange computed when it
+        did.
         """
+        day = self._compute_day_factor(actions, prior_close=prior_close, use_reference=False)
+        has_reference = any(
+            a.action_type == CorporateActionType.EX_RIGHTS_REFERENCE for a in actions
+        )
+        if not has_reference or (day.resolved and day.reconciled is not False):
+            return day
+
+        reason = (
+            "; ".join(day.unresolved)
+            if not day.resolved
+            else f"decomposition missed the exchange's ratio by {day.residual_bps:.1f} bps"
+        )
+        fallback = self._compute_day_factor(actions, prior_close=prior_close, use_reference=True)
+        if not fallback.resolved:
+            return day
+        fallback.substituted = f"exchange reference used instead of the decomposition: {reason}"
+        log.info(
+            "adjustment_reference_substituted",
+            symbol=fallback.symbol,
+            ex_date=str(fallback.ex_date),
+            reason=reason,
+        )
+        return fallback
+
+    def _compute_day_factor(
+        self,
+        actions: list[CorporateAction],
+        *,
+        prior_close: Decimal | None,
+        use_reference: bool,
+    ) -> DayFactor:
         day = DayFactor(symbol=actions[0].symbol, ex_date=actions[0].ex_date)
 
         published_before = _positive_ref(actions, "reference_price_before")
@@ -345,12 +405,15 @@ class AdjustmentService:
         # effect — cash included, since 權息 is one combined figure. Where the
         # event is also known decomposed (the forecast table), the components
         # are computed as always and the reference becomes the check on them.
-        reference_mode = bool(references) and not decomposed
+        reference_mode = bool(references) and (use_reference or not decomposed)
 
         for a in chosen:
             kind = CorporateActionType(a.action_type)
             by_kind.setdefault(kind, []).append(a)
 
+            if reference_mode and kind in _INSIDE_THE_REFERENCE:
+                # Already inside the published ratio; carries a factor of 1.
+                continue
             if kind is CorporateActionType.CASH_DIVIDEND:
                 if not reference_mode:
                     cash += _dec(a.cash_dividend) or ZERO
@@ -579,6 +642,7 @@ class AdjustmentService:
             unresolved=[f for f in factors if not f.resolved],
             mismatched=[f for f in factors if f.reconciled is False],
             rows_written=rows_written,
+            substituted=[f for f in factors if f.substituted],
         )
         log.info(
             "adjustment_applied",

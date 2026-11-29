@@ -16,8 +16,23 @@
    published. Cash is included in that ratio, because `權息` is one combined
    figure. Any cash row for the same day carries a factor of 1.
 3. Where the same event is also known decomposed (TWT48U_ALL), the
-   decomposition is computed as before. The reference ratio then goes back to
-   being the reconciliation check on it.
+   decomposition is computed as before, and the reference ratio is the
+   reconciliation check on it. If the decomposition cannot be resolved, or
+   misses the published ratio by more than the reconciliation tolerance
+   (30 bps), the published ratio replaces it. The substitution is recorded on
+   the day (`DayFactor.substituted`) and listed by `adjust`.
+
+   Measured on the first whole-market run (2024-01-02 → 2026-11-27, 2,831
+   ex-dates):
+   - Three rights issues still had no subscription price in the forecast long
+     after going ex: 3016 on 2026-08-27, 4977 on 09-01 and 6533 on 09-07. They
+     blocked their symbols.
+   - 2614 on 2026-10-06 was forecast as NT$0.40 cash plus 0.08 shares, which
+     implies a reference of 17.31. The exchange published 16.13, a miss of
+     734 bps.
+
+   The forecast describes an event before it happens; the reference is what
+   the exchange computed when it did.
 4. For adjustment coverage, a source that declares `EX_RIGHTS_REFERENCE`
    satisfies the `STOCK_DIVIDEND` and `RIGHTS_ISSUE` requirements
    (`COVERED_BY_REFERENCE`). Nothing else changes: `CASH_DIVIDEND` and

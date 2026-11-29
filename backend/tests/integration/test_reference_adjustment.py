@@ -120,6 +120,82 @@ class TestReferenceFactor:
         assert day.factor == expected
         assert day.reconciled is True, f"{day.residual_bps} bps"
 
+    def test_an_unpriced_rights_issue_falls_back_to_the_published_ratio(self, session):
+        """3016 on 2026-08-27 (DB, 2026-11-29): the forecast still had no
+        subscription price, but the event had gone ex and TWT49U published
+        102.00 → 101.80. The exchange's ratio stands in, and says so."""
+        day = AdjustmentService(session).compute_day_factor(
+            [
+                _action(
+                    REF,
+                    id_=1,
+                    reference_price_before=Decimal("102.00"),
+                    reference_price_after=Decimal("101.80"),
+                ),
+                _action(
+                    CorporateActionType.RIGHTS_ISSUE,
+                    id_=2,
+                    source=FORECAST,
+                    subscription_ratio=Decimal("0.009966"),
+                    subscription_price=None,
+                ),
+            ]
+        )
+        assert day.resolved
+        assert day.factor == Decimal("101.80") / Decimal("102.00")
+        assert day.substituted and "subscription price" in day.substituted
+        assert day.components == {1: day.factor, 2: 1}
+
+    def test_a_decomposition_that_misses_the_exchange_is_replaced(self, session):
+        """2614 on 2026-10-06: the forecast said NT$0.40 cash and 0.08 shares,
+        which implies (19.10 − 0.40) / 1.08 = 17.31. The exchange published
+        16.13 — 734 bps away. The published ratio is what the market used."""
+        day = AdjustmentService(session).compute_day_factor(
+            [
+                _action(
+                    REF,
+                    id_=1,
+                    reference_price_before=Decimal("19.10"),
+                    reference_price_after=Decimal("16.13"),
+                ),
+                _action(
+                    CorporateActionType.CASH_DIVIDEND,
+                    id_=2,
+                    source=FORECAST,
+                    cash_dividend=Decimal("0.40"),
+                ),
+                _action(
+                    CorporateActionType.STOCK_DIVIDEND,
+                    id_=3,
+                    source=FORECAST,
+                    stock_dividend=Decimal("0.08"),
+                ),
+            ]
+        )
+        assert day.resolved
+        assert day.factor == Decimal("16.13") / Decimal("19.10")
+        assert day.substituted and "bps" in day.substituted
+        product = Decimal(1)
+        for share in day.components.values():
+            product *= share
+        assert product == day.factor
+
+    def test_without_a_reference_an_unpriced_rights_issue_still_blocks(self, session):
+        day = AdjustmentService(session).compute_day_factor(
+            [
+                _action(
+                    CorporateActionType.RIGHTS_ISSUE,
+                    id_=1,
+                    source=FORECAST,
+                    subscription_ratio=Decimal("0.009966"),
+                    subscription_price=None,
+                )
+            ],
+            prior_close=Decimal("102"),
+        )
+        assert not day.resolved
+        assert day.substituted is None
+
     def test_disagreeing_reference_prices_block_the_day(self, session):
         day = AdjustmentService(session).compute_day_factor(
             [

@@ -325,6 +325,12 @@ async def run_adjust(start: date, end: date, symbol: str | None, force: bool) ->
     print(f"  events    {report.events} ex-dates, {report.rows_written} bars rewritten")
     for day in report.unresolved[:10]:
         print(f"  unresolved {day.symbol} {day.ex_date}: {'; '.join(day.unresolved)}")
+    # ADR-032: the exchange's published ratio stood in for a forecast
+    # decomposition that was incomplete or wrong. Listed so it can be looked at.
+    for day in report.substituted[:10]:
+        print(f"  reference  {day.symbol} {day.ex_date}: {day.substituted}")
+    if len(report.substituted) > 10:
+        print(f"  reference  ... and {len(report.substituted) - 10} more")
     # Not fatal, and not silent either. A factor that disagrees with the
     # exchange's own reference price is either a parse error or a real oddity,
     # and both are worth a look before the series is trusted.
