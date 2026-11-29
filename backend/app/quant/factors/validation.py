@@ -21,6 +21,7 @@ without its sample size attached.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
@@ -92,12 +93,12 @@ class FactorValidity:
             "verdict": str(self.verdict),
             "production_eligible": self.verdict.production_eligible,
             "dates": self.dates,
-            "mean_symbols": round(self.mean_symbols, 2),
+            "mean_symbols": _round(self.mean_symbols, 2),
             "ic": _round(self.ic),
             "rank_ic": _round(self.rank_ic),
             "ic_ir": _round(self.ic_ir),
             "ic_t_stat": _round(self.ic_t_stat),
-            "quantile_returns": [round(q, 6) for q in self.quantile_returns],
+            "quantile_returns": [_round(q) for q in self.quantile_returns],
             "monotonic": self.monotonic,
             "spread_return": _round(self.spread_return),
             "spread_t_stat": _round(self.spread_t_stat),
@@ -111,7 +112,17 @@ class FactorValidity:
 
 
 def _round(value: float | None, places: int = 6) -> float | None:
-    return None if value is None else round(float(value), places)
+    """Rounded, and NaN or infinity as None.
+
+    A metric over an empty set — a quantile bucket nobody fell into, a mean of
+    all-NaN values — is NaN, and JSON has no NaN: PostgreSQL refused the whole
+    verdict batch on the first validation over years of real data
+    (2026-11-29). An empty set is "no observation", which is what None says.
+    """
+    if value is None:
+        return None
+    number = float(value)
+    return round(number, places) if math.isfinite(number) else None
 
 
 def forward_returns(panel: pl.DataFrame, horizon: int = 20) -> pl.DataFrame:
