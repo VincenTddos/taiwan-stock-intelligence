@@ -46,13 +46,10 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    remaining = (
-        op.get_bind()
-        .execute(
-            sa.text("SELECT count(*) FROM corporate_actions WHERE action_type = 'EX_RIGHTS_REFERENCE'")
-        )
-        .scalar_one()
+    count_sql = sa.text(
+        "SELECT count(*) FROM corporate_actions WHERE action_type = 'EX_RIGHTS_REFERENCE'"
     )
+    remaining = op.get_bind().execute(count_sql).scalar_one()
     if remaining:
         raise RuntimeError(
             f"{remaining} EX_RIGHTS_REFERENCE corporate actions exist; downgrading would "
