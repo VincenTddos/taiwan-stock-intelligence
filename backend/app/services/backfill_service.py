@@ -29,6 +29,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.logging import get_logger
 from app.ingest.pipeline import IngestionPipeline
+from app.models.market import TradingCalendar
 from app.models.ops import BackfillCheckpoint, BackfillStatus
 from app.providers.base import BaseMarketDataProvider, ProviderError, ProviderErrorKind
 from app.services.calendar_service import TradingCalendarService
@@ -118,12 +119,48 @@ class BackfillService:
         await self.session.flush()
         return checkpoint
 
-    async def plan_units(self, checkpoint: BackfillCheckpoint, market: str = "TWSE") -> list[date]:
-        """Remaining trading days from the cursor onwards.
+    async def plan_units(
+        self,
+        checkpoint: BackfillCheckpoint,
+        market: str = "TWSE",
+        *,
+        observe_calendar: bool = False,
+        start: date | None = None,
+    ) -> list[date]:
+        """Remaining units from the cursor (or `start`) onwards.
 
-        Driven by the calendar, so closed sessions are never requested.
+        Normally driven by the calendar, so closed sessions are never requested.
+
+        With `observe_calendar` the calendar is what is being established
+        (ADR-031): every Monday-Saturday is a unit unless the calendar already
+        knows the day was closed. Saturdays are included because make-up
+        Saturday sessions really traded; Sundays are not.
         """
-        return await self.calendar.trading_days(checkpoint.cursor, checkpoint.range_end, market)
+        first = start or checkpoint.cursor
+        if not observe_calendar:
+            return await self.calendar.trading_days(first, checkpoint.range_end, market)
+
+        closed = set(
+            (
+                await self.session.execute(
+                    select(TradingCalendar.calendar_date).where(
+                        TradingCalendar.market == market,
+                        TradingCalendar.calendar_date >= first,
+                        TradingCalendar.calendar_date <= checkpoint.range_end,
+                        TradingCalendar.is_trading_day.is_(False),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        units: list[date] = []
+        day = first
+        while day <= checkpoint.range_end:
+            if day.weekday() != 6 and day not in closed:
+                units.append(day)
+            day += timedelta(days=1)
+        return units
 
     # ------------------------------------------------------------------
     async def run(
@@ -136,17 +173,29 @@ class BackfillService:
         batch_size: int = 20,
         max_units: int | None = None,
         enforce_calendar: bool = True,
+        observe_calendar: bool = False,
         on_progress: Callable[[BackfillProgress], None] | None = None,
     ) -> BackfillProgress:
-        """Process units from the cursor, committing progress after each batch."""
+        """Process units from the cursor, committing progress after each batch.
+
+        `observe_calendar` (ADR-031): the fetch's own answer establishes the
+        calendar for each day before its records go through the calendar
+        guard — published quotes mean open, the exchange's "no data" means
+        closed. Only meaningful for a whole-market dated dataset.
+        """
         started = time.perf_counter()
-        units = await self.plan_units(checkpoint, market)
+        units = await self.plan_units(checkpoint, market, observe_calendar=observe_calendar)
         if max_units is not None:
             units = units[:max_units]
 
-        if checkpoint.units_total is None:
-            all_units = await self.calendar.trading_days(
+        if observe_calendar:
+            await self.calendar.close_unprobed_sundays(
                 checkpoint.range_start, checkpoint.range_end, market
+            )
+
+        if checkpoint.units_total is None:
+            all_units = await self.plan_units(
+                checkpoint, market, observe_calendar=observe_calendar, start=checkpoint.range_start
             )
             checkpoint.units_total = len(all_units)
 
@@ -163,6 +212,15 @@ class BackfillService:
         for index, unit in enumerate(units, start=1):
             try:
                 result = await fetch(provider, unit)
+                if observe_calendar:
+                    quoted = len({r["symbol"] for r in result.records})
+                    await self.calendar.record_observed_session(
+                        unit,
+                        traded=quoted > 0,
+                        symbol_count=quoted,
+                        evidence=f"{quoted} symbols quoted in {result.metadata.source_endpoint}",
+                        market=market,
+                    )
                 outcome = await self.pipeline.run(
                     result, dataset=checkpoint.dataset, enforce_calendar=enforce_calendar
                 )
@@ -174,7 +232,12 @@ class BackfillService:
             except ProviderError as exc:
                 if exc.kind is ProviderErrorKind.NO_DATA:
                     # The source has nothing for this day. Legitimate for a
-                    # symbol that had not listed yet — not a failure.
+                    # symbol that had not listed yet — not a failure. In an
+                    # observed build it is the evidence that the day was closed.
+                    if observe_calendar:
+                        await self.calendar.record_observed_session(
+                            unit, traded=False, evidence=f"no session: {exc}", market=market
+                        )
                     checkpoint.units_skipped += 1
                     consecutive_failures = 0
                 else:
@@ -231,7 +294,7 @@ class BackfillService:
                 if on_progress:
                     on_progress(progress)
         else:
-            remaining = await self.plan_units(checkpoint, market)
+            remaining = await self.plan_units(checkpoint, market, observe_calendar=observe_calendar)
             if not remaining:
                 checkpoint.status = BackfillStatus.COMPLETED
                 from datetime import UTC, datetime

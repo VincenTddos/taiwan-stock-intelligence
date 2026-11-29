@@ -19,6 +19,8 @@ recorded responses without any network.
 
 from __future__ import annotations
 
+import re
+from dataclasses import replace
 from datetime import date
 from typing import Any
 
@@ -324,6 +326,107 @@ def parse_stock_day(payload: Any, symbol: str) -> tuple[list[dict[str, Any]], li
     return records, errors
 
 
+_HTML_TAG = re.compile(r"<[^>]+>")
+
+#: Columns that identify the closing-quotes table inside the RWD MI_INDEX
+#: response. The table's position and title change with the date (the title
+#: embeds the ROC date), so it is found by its columns, never by index.
+_DAILY_QUOTES_KEY_FIELDS = ("證券代號", "收盤價", "開盤價")
+
+
+def _strip_tags(value: object) -> str:
+    """`<p style= color:green>-</p>` -> `-`. The sign column is HTML."""
+    return _HTML_TAG.sub("", str(value)).strip() if value is not None else ""
+
+
+def parse_daily_quotes_by_date(
+    payload: Any, trading_date: date
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Parse the dated whole-market closing quotes (RWD `MI_INDEX`, ALLBUT0999).
+
+    One request returns every listed stock and ETF for one session — the
+    exchange's own 每日收盤行情, with warrants and callable bull/bear contracts
+    left out by its own selector (as for T86, ADR-030). This is what makes a
+    whole-market history a few thousand requests instead of one per symbol per
+    month. Records have exactly the shape `parse_stock_day_all` produces, so
+    the pipeline cannot tell which endpoint a session came from except by its
+    provenance.
+
+    A non-trading day is answered with `stat` != OK and no tables; that is
+    reported as NO_DATA, and the backfill reads it as evidence of a closed
+    session (ADR-031).
+    """
+    if not isinstance(payload, dict):
+        raise ProviderError(
+            ProviderErrorKind.SCHEMA_CHANGED,
+            f"MI_INDEX (dated) should be an object, got {type(payload).__name__}",
+            source=MARKET,
+        )
+
+    stat = clean(payload.get("stat"))
+    if stat and stat.upper() != "OK":
+        raise ProviderError(ProviderErrorKind.NO_DATA, f"stat={stat}", source=MARKET)
+
+    # The exchange echoes the date it answered for. A mismatch would mean the
+    # response is for another session, and stamping it with the requested date
+    # is exactly the error the calendar guard exists to prevent.
+    answered = clean(payload.get("date"))
+    expected = f"{trading_date.year:04d}{trading_date.month:02d}{trading_date.day:02d}"
+    if answered != expected:
+        raise ProviderError(
+            ProviderErrorKind.SCHEMA_CHANGED,
+            f"MI_INDEX answered for date={answered!r}, requested {expected}",
+            source=MARKET,
+        )
+
+    table = next(
+        (
+            t
+            for t in payload.get("tables") or []
+            if isinstance(t, dict)
+            and all(f in (t.get("fields") or []) for f in _DAILY_QUOTES_KEY_FIELDS)
+        ),
+        None,
+    )
+    if table is None:
+        raise ProviderError(
+            ProviderErrorKind.SCHEMA_CHANGED,
+            "MI_INDEX has no table with 證券代號/開盤價/收盤價 columns",
+            source=MARKET,
+        )
+
+    records: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+
+    for raw in rows_to_dicts(list(table["fields"]), list(table.get("data") or [])):
+        try:
+            change, comparable = parse_change(
+                raw.get("漲跌價差"), sign=_strip_tags(raw.get("漲跌(+/-)")), field="漲跌價差"
+            )
+            records.append(
+                {
+                    "symbol": parse_symbol(raw.get("證券代號"), field="證券代號"),
+                    "market": MARKET,
+                    "trading_date": trading_date,
+                    "name": parse_name(raw.get("證券名稱")),
+                    "open": parse_decimal(raw.get("開盤價"), field="開盤價"),
+                    "high": parse_decimal(raw.get("最高價"), field="最高價"),
+                    "low": parse_decimal(raw.get("最低價"), field="最低價"),
+                    "close": parse_decimal(raw.get("收盤價"), field="收盤價"),
+                    "change": change,
+                    "volume": parse_int(raw.get("成交股數"), field="成交股數"),
+                    "turnover": parse_decimal(raw.get("成交金額"), field="成交金額"),
+                    "trade_count": parse_int(raw.get("成交筆數"), field="成交筆數"),
+                    "note": None if comparable else "NOT_COMPARABLE",
+                    "source": MARKET,
+                }
+            )
+        except (ParseError, AttributeError) as exc:
+            errors.append({"reason": str(exc), "raw": raw})
+
+    return records, errors
+
+
 def parse_index_quotes(payload: Any) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Parse `MI_INDEX`. The sign lives in `漲跌`, not in `漲跌點數`."""
     if not isinstance(payload, list):
@@ -475,6 +578,18 @@ def parse_institutional_flow(
 # warrants looked like on the day it was written. See ADR-030.
 T86_SELECT_TYPE = "ALLBUT0999"
 
+#: The same selector, for the dated closing quotes. Measured 2026-08-14: 1,378
+#: securities, the closing-quotes table of a 248 KB response.
+DAILY_QUOTES_TYPE = "ALLBUT0999"
+
+#: Floor on the spacing of requests to www.twse.com.tw. These dated endpoints
+#: are the ones a backfill calls thousands of times in a row, and the site
+#: blocks bulk callers; the OpenAPI snapshots are called a handful of times a
+#: day. A conservative choice rather than a published limit — the exchange
+#: publishes none — so a ten-year whole-market backfill (~3,100 requests,
+#: ADR-031) takes about 2.6 hours instead of risking a block halfway through.
+RWD_MIN_INTERVAL_MS = 3000
+
 
 class TWSEProvider(BaseMarketDataProvider):
     code = MARKET
@@ -513,7 +628,13 @@ class TWSEProvider(BaseMarketDataProvider):
         self._rwd = HttpFetcher(
             source=MARKET,
             base_url=RWD_BASE,
-            rate_limit=cfg,
+            # Its own bucket and a slower pace; see RWD_MIN_INTERVAL_MS.
+            rate_limit=replace(
+                cfg,
+                source=f"{cfg.source}_RWD",
+                max_concurrency=1,
+                min_interval_ms=max(cfg.min_interval_ms, RWD_MIN_INTERVAL_MS),
+            ),
             limiter=limiter or get_rate_limiter(),
             timeout_seconds=timeout_seconds,
             max_retries=max_retries,
@@ -580,22 +701,31 @@ class TWSEProvider(BaseMarketDataProvider):
             meta.data_as_of = records[-1]["trading_date"] if records else None
             return ProviderResult(records, meta, errors, raw_payload=payload)
 
-        # Whole market, latest trading day only. No date parameter exists.
+        # Whole market, a named session: the dated closing quotes. This is the
+        # historical whole-market path, and also what a re-run for a specific
+        # past day uses — the snapshot below can only ever answer for the
+        # latest session.
+        if trading_date is not None:
+            params = {
+                "date": f"{trading_date.year:04d}{trading_date.month:02d}{trading_date.day:02d}",
+                "type": DAILY_QUOTES_TYPE,
+                "response": "json",
+            }
+            payload, meta = await self._rwd.fetch_json(
+                "/afterTrading/MI_INDEX", dataset="daily_prices", params=params
+            )
+            records, errors = parse_daily_quotes_by_date(payload, trading_date)
+            meta.data_as_of = trading_date
+            return ProviderResult(records, meta, errors, raw_payload=payload)
+
+        # Whole market, latest trading day only. No date parameter exists, so
+        # the date comes from the payload (on a holiday the snapshot silently
+        # repeats the previous session; it never claims to be today's).
         payload, meta = await self._openapi.fetch_json(
             "/exchangeReport/STOCK_DAY_ALL", dataset="daily_prices"
         )
         records, errors = parse_stock_day_all(payload)
         meta.data_as_of = records[0]["trading_date"] if records else None
-
-        if trading_date is not None and meta.data_as_of != trading_date:
-            # The snapshot repeats the previous session on non-trading days.
-            # Refusing here is what stops a holiday from being written as a
-            # duplicate of the day before.
-            raise ProviderError(
-                ProviderErrorKind.NO_DATA,
-                f"snapshot is for {meta.data_as_of}, not the requested {trading_date}",
-                source=MARKET,
-            )
         return ProviderResult(records, meta, errors, raw_payload=payload)
 
     async def get_market_index(self, *, trading_date: date | None = None) -> ProviderResult:
@@ -638,12 +768,15 @@ class TWSEProvider(BaseMarketDataProvider):
 
 
 __all__ = [
+    "DAILY_QUOTES_TYPE",
     "INDUSTRY_NAMES",
     "MARKET_INDEX_NAMES",
     "OPENAPI_BASE",
     "RWD_BASE",
+    "RWD_MIN_INTERVAL_MS",
     "T86_SELECT_TYPE",
     "TWSEProvider",
+    "parse_daily_quotes_by_date",
     "parse_holiday_schedule",
     "parse_index_quotes",
     "parse_institutional_flow",

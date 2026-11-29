@@ -41,6 +41,10 @@ log = get_logger(__name__)
 
 WEEKEND = {5, 6}  # Saturday, Sunday
 
+#: `trading_calendar.source` for days established from the exchange's own dated
+#: quotes rather than its published schedule (ADR-031).
+OBSERVED_SOURCE = "TWSE_OBSERVED"
+
 
 class CalendarNotPopulated(RuntimeError):
     """Raised when a job asks about a date the calendar does not cover.
@@ -255,6 +259,119 @@ class TradingCalendarService:
         return len(rows)
 
     # ------------------------------------------------------------------
+    async def record_observed_session(
+        self,
+        day: date,
+        *,
+        traded: bool,
+        symbol_count: int | None = None,
+        evidence: str,
+        market: str = "TWSE",
+    ) -> str:
+        """Record what the exchange's own dated quotes say about one day.
+
+        For years whose published schedule is no longer served (ADR-031) this
+        *is* the calendar: a day the exchange published closing quotes for was
+        open, a day it answered "no data" for was closed. Where a row already
+        exists — a year built from the published schedule — the observation
+        corroborates it rather than replacing it, with one exception carried
+        over from `verify_against_observations`: published quotes beat a
+        schedule that said closed.
+
+        Returns what happened: created / confirmed / reopened / conflict /
+        unchanged. `conflict` (schedule open, exchange has no session) is left
+        as it is and reported, because an ingestion gap and an unannounced
+        closure look identical from here.
+        """
+        row = await self.session.get(TradingCalendar, (market, day))
+        weekday = day.weekday()
+
+        if row is None:
+            self.session.add(
+                TradingCalendar(
+                    market=market,
+                    calendar_date=day,
+                    is_trading_day=traded,
+                    session_type=str(SessionType.FULL if traded else SessionType.CLOSED),
+                    holiday_name=None
+                    if traded
+                    else ("週六" if weekday == 5 else "週日" if weekday == 6 else None),
+                    description=evidence,
+                    source=OBSERVED_SOURCE,
+                    verified_by_volume=traded,
+                    observed_symbol_count=symbol_count if traded else None,
+                )
+            )
+            await self.session.flush()
+            return "created"
+
+        if traded:
+            outcome = "confirmed"
+            if not row.is_trading_day:
+                row.is_trading_day = True
+                row.session_type = str(SessionType.FULL)
+                row.description = (
+                    f"reopened by observation ({symbol_count} symbols quoted); "
+                    f"schedule said: {row.holiday_name}"
+                )
+                outcome = "reopened"
+            row.verified_by_volume = True
+            row.observed_symbol_count = symbol_count
+            await self.session.flush()
+            return outcome
+
+        if row.is_trading_day:
+            log.warning(
+                "trading_calendar_observation_conflict",
+                market=market,
+                day=str(day),
+                source=row.source,
+                evidence=evidence,
+            )
+            return "conflict"
+        return "unchanged"
+
+    async def close_unprobed_sundays(self, start: date, end: date, market: str = "TWSE") -> int:
+        """Give every Sunday in range without a row an explicit closed row.
+
+        Sundays are not requested during an observed build, which saves about
+        520 requests over ten years. Saturdays *are* requested: make-up
+        Saturday sessions really traded (2016-06-04, 2017-02-18 and 2018-03-31
+        were measured live). "Sunday is closed" is an assumption, not an
+        observation, and the row says so — so a missing row still only ever
+        means "never built".
+        """
+        existing = set(
+            (
+                await self.session.execute(
+                    select(TradingCalendar.calendar_date).where(
+                        TradingCalendar.market == market,
+                        TradingCalendar.calendar_date >= start,
+                        TradingCalendar.calendar_date <= end,
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        cursor = start + timedelta(days=(6 - start.weekday()) % 7)
+        rows: list[dict[str, object]] = []
+        while cursor <= end:
+            if cursor not in existing:
+                rows.append(
+                    {
+                        "market": market,
+                        "calendar_date": cursor,
+                        "is_trading_day": False,
+                        "session_type": str(SessionType.CLOSED),
+                        "holiday_name": "週日",
+                        "description": "Sunday: not probed (assumed closed), ADR-031",
+                        "source": OBSERVED_SOURCE,
+                    }
+                )
+            cursor += timedelta(days=7)
+        return await self.upsert(rows)
+
     async def verify_against_observations(
         self, start: date, end: date, market: str = "TWSE", min_symbols: int = 1
     ) -> dict[str, list[str]]:
@@ -340,4 +457,10 @@ class TradingCalendarService:
         }
 
 
-__all__ = ["WEEKEND", "CalendarNotPopulated", "ScheduleYearMismatch", "TradingCalendarService"]
+__all__ = [
+    "OBSERVED_SOURCE",
+    "WEEKEND",
+    "CalendarNotPopulated",
+    "ScheduleYearMismatch",
+    "TradingCalendarService",
+]
