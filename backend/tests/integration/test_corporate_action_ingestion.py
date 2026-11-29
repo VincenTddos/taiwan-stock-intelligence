@@ -83,7 +83,10 @@ class TestReplayedIngestion:
         rows = (await session.execute(select(CorporateAction))).scalars().all()
         assert rows
         assert {r.source for r in rows} == {"TWSE_EXRIGHT_RESULTS"}
-        assert {r.action_type for r in rows} == {str(CorporateActionType.CASH_DIVIDEND)}
+        assert {r.action_type for r in rows} == {
+            str(CorporateActionType.CASH_DIVIDEND),
+            str(CorporateActionType.EX_RIGHTS_REFERENCE),
+        }
         assert all(r.reference_price_before is not None for r in rows), (
             "the exchange's own reference prices are what every factor is checked "
             "against, so they must survive ingestion"
@@ -117,16 +120,32 @@ class TestReplayedIngestion:
         assert count == again
         assert first["outcome"]["records_in"] == second["outcome"]["records_in"]
 
-    async def test_undecomposable_rows_are_quarantined_not_dropped(
+    async def test_combined_rows_are_stored_as_their_price_effect_not_dropped(
         self, session, registry, seeded_corporate_action_sources, master
     ):
-        """A 權 row is a real event this endpoint cannot quantify.
+        """A 權 row is a real event whose components this endpoint cannot split.
 
         Dropping it would make a quarter with an unsplittable event look like a
-        quarter with no event at all.
+        quarter with no event at all. Since ADR-032 it is stored as what it is:
+        the exchange's before and after prices, with no ratio inferred.
         """
         result = await _ingest(session, registry, "TWSE_EXRIGHT_RESULTS")
-        assert result["outcome"]["records_quarantined"] > 0
+        assert result["outcome"]["records_quarantined"] == 0
+        combined = (
+            (
+                await session.execute(
+                    select(CorporateAction).where(
+                        CorporateAction.action_type == str(CorporateActionType.EX_RIGHTS_REFERENCE)
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert combined
+        for row in combined:
+            assert row.reference_price_before and row.reference_price_after
+            assert row.stock_dividend is None and row.subscription_ratio is None
 
 
 class TestCoverageIsRecordedForWhatWasSearched:
@@ -185,12 +204,15 @@ class TestCoverageIsRecordedForWhatWasSearched:
                 select(CorporateActionCoverage).where(CorporateActionCoverage.symbol == "1101")
             )
         ).scalar_one()
-        assert row.action_types == [str(CorporateActionType.CASH_DIVIDEND)]
+        assert row.action_types == sorted(
+            [str(CorporateActionType.CASH_DIVIDEND), str(CorporateActionType.EX_RIGHTS_REFERENCE)]
+        )
+        assert str(CorporateActionType.STOCK_DIVIDEND) not in row.action_types
 
     async def test_one_source_alone_is_not_enough_to_adjust(
         self, session, registry, seeded_corporate_action_sources, master
     ):
-        """Dividends-only coverage leaves a capital reduction unaccounted for."""
+        """The results table leaves a capital reduction unaccounted for."""
         await _ingest(session, registry, "TWSE_EXRIGHT_RESULTS")
         svc = CorporateActionCoverageService(session)
         with pytest.raises(AdjustmentNotPermitted, match="never searched for"):
@@ -201,10 +223,12 @@ class TestCoverageIsRecordedForWhatWasSearched:
     ):
         """What the whole arrangement is for: coverage unions across sources.
 
-        The results table brings cash dividends with history, the reduction
-        table brings capital reductions, and the forecast table brings stock
-        dividends and rights issues from today forward. Only together do they
-        cover every price-affecting class TWSE actually publishes.
+        The results table brings cash dividends and — since ADR-032 — every
+        ex-rights event's published price effect, with history; the reduction
+        table brings capital reductions. Together they cover every
+        price-affecting class TWSE publishes, back to where they were searched.
+        Before ADR-032 the window opened only "from today", because stock
+        dividends and rights issues came from the forward-only forecast alone.
         """
         today = date.today()
         for source in (
@@ -215,12 +239,12 @@ class TestCoverageIsRecordedForWhatWasSearched:
             await _ingest(session, registry, source, date(2019, 1, 1), today)
 
         svc = CorporateActionCoverageService(session)
-        # The forecast table cannot reach back, so the window that all three
-        # cover starts today. That is a real limit, and the guard states it.
         await svc.assert_adjustable(["1101"], today, today)
+        await svc.assert_adjustable(["1101"], date(2019, 1, 1), today)
 
+        # Searched from 2019 only: an earlier window is still refused.
         with pytest.raises(AdjustmentNotPermitted, match="does not span"):
-            await svc.assert_adjustable(["1101"], date(2019, 1, 1), today)
+            await svc.assert_adjustable(["1101"], date(2018, 1, 1), today)
 
 
 class TestRequestsAreShapedByTheSource:

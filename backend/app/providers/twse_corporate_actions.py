@@ -9,14 +9,17 @@ is recorded in ADR-022:
 * `TWT49U` 除權除息計算結果表 — ex-date after the fact, with the exchange's own
   pre-close and reference price. Serves a full year per request. Its
   `權值+息值` column is a **combined** figure expressed in price units, so for
-  anything other than a pure `息` row it cannot be decomposed.
+  anything other than a pure `息` row it cannot be decomposed. Those rows are
+  kept as EX_RIGHTS_REFERENCE: the exchange's before and after prices, whose
+  ratio is the event's price effect (ADR-032).
 * `TWTAUU` 減資恢復買賣參考價格 — capital reductions, 2019–2026 in one request.
 
 Each provider declares `supported_actions` as narrowly as the data justifies.
 That is the whole mechanism by which "this source found nothing" is kept
 distinct from "this source cannot see that": TWT49U is not permitted to claim
 coverage of stock dividends merely because it lists a `權` row it cannot
-quantify.
+decompose. It claims EX_RIGHTS_REFERENCE, and the coverage guard decides what
+that is allowed to stand in for.
 
 The parsers are pure functions over already-decoded payloads, tested directly
 against recorded responses. Nothing here computes an adjustment factor — that is
@@ -168,14 +171,16 @@ def parse_forecast(payload: Any) -> tuple[list[dict[str, Any]], list[dict[str, A
 
 # ------------------------------------------------------------------- TWT49U
 def parse_results(payload: Any) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """除權除息計算結果表 → cash dividends, plus reference prices for everything.
+    """除權除息計算結果表 → cash dividends, and ex-rights price effects.
 
-    Only `息` rows become actions. For `權` and `權息` the published
+    `息` rows become CASH_DIVIDEND actions. For `權` and `權息` the published
     `權值+息值` is a single number in price units covering a share ratio, a
     subscription, or both — it cannot be decomposed, and guessing which
     component it represents would put a fabricated ratio into the adjustment
-    chain. Those rows still yield their reference prices, which is what this
-    endpoint is uniquely good for.
+    chain. Those rows become EX_RIGHTS_REFERENCE actions instead: the
+    exchange's own before and after prices, whose ratio *is* the event's price
+    effect (ADR-032). Until 2026-11-29 they were quarantined, which left every
+    historical stock dividend and rights issue uncovered.
     """
     if not isinstance(payload, dict) or "fields" not in payload:
         raise ProviderError(
@@ -222,19 +227,25 @@ def parse_results(payload: Any) -> tuple[list[dict[str, Any]], list[dict[str, An
                 record["action_type"] = CorporateActionType.CASH_DIVIDEND
                 record["cash_dividend"] = _num(row[idx["權值+息值"]])
                 records.append(record)
+            elif kind in ("權", "權息"):
+                # The event is real and its components cannot be read from this
+                # endpoint, but its price effect can: the exchange published the
+                # before and after prices it computed. Stored as that and nothing
+                # more (ADR-032) — no ratio is inferred.
+                before, after = record["reference_price_before"], record["reference_price_after"]
+                if before is None or after is None or before <= 0 or after <= 0:
+                    errors.append(
+                        {
+                            "row": record["raw"],
+                            "error": f"權/息={kind!r} without both reference prices",
+                            "kind": "no_reference_price",
+                        }
+                    )
+                    continue
+                record["action_type"] = CorporateActionType.EX_RIGHTS_REFERENCE
+                records.append(record)
             else:
-                # Not an error and not a record. The event is real, this source
-                # simply cannot say what it consisted of.
-                errors.append(
-                    {
-                        "row": record["raw"],
-                        "error": (
-                            f"權/息={kind!r}: 權值+息值 is a combined price effect and "
-                            "cannot be decomposed from this endpoint — see TWT48U_ALL"
-                        ),
-                        "kind": "undecomposable",
-                    }
-                )
+                errors.append({"row": record["raw"], "error": f"unknown 權/息 value {kind!r}"})
         except (ParseError, KeyError, IndexError, TypeError) as exc:
             errors.append({"row": row, "error": str(exc)})
 
@@ -408,13 +419,18 @@ class TWSEForecastProvider(_TWSEBase):
 
 
 class TWSEResultsProvider(_TWSEBase):
-    """除權除息計算結果表. Cash dividends only — see `parse_results`."""
+    """除權除息計算結果表. Cash dividends, and every ex-rights event's published
+    price effect — see `parse_results` and ADR-032."""
 
     code = "TWSE_EXRIGHT_RESULTS"
     market = MARKET
     transport = Transport.LIVE
-    supported_actions = frozenset({CorporateActionType.CASH_DIVIDEND})
-    history_starts = date(2019, 1, 1)
+    supported_actions = frozenset(
+        {CorporateActionType.CASH_DIVIDEND, CorporateActionType.EX_RIGHTS_REFERENCE}
+    )
+    # Measured 2026-11-29: a 2016 request answers (734 rows: 599 息, 101 權息,
+    # 34 權). Earlier years were not probed, so nothing earlier is claimed.
+    history_starts = date(2016, 1, 1)
 
     async def get_corporate_actions(
         self, *, start: date, end: date, symbol: str | None = None
@@ -447,7 +463,8 @@ class TWSEReductionProvider(_TWSEBase):
     market = MARKET
     transport = Transport.LIVE
     supported_actions = frozenset({CorporateActionType.CAPITAL_REDUCTION})
-    history_starts = date(2019, 1, 1)
+    # Measured 2026-11-29: 2016, 2017 and 2018 each answer (33, 37, 34 rows).
+    history_starts = date(2016, 1, 1)
     # Measured on 2026-08-19: year-to-date 2.9 s, one full year 30.6 s, eight
     # years no response at all inside 90 s. A year at a time is the largest
     # request that reliably answers.
