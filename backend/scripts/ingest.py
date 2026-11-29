@@ -29,7 +29,7 @@ from app.core.config import get_settings
 from app.core.logging import configure_logging, get_logger
 from app.db.session import dispose_engine, get_sessionmaker
 from app.ingest import jobs
-from app.models.market import StockMaster
+from app.models.market import DailyPrice, StockMaster
 from app.providers.base import BaseMarketDataProvider, ProviderError
 from app.providers.registry import CORPORATE_ACTION_PROVIDER_TYPES, ProviderRegistry
 from app.services.adjustment_service import AdjustmentService
@@ -300,12 +300,18 @@ async def run_adjust(start: date, end: date, symbol: str | None, force: bool) ->
         if symbol:
             symbols = [symbol]
         else:
+            # Everything that traded in the window, not only today's company
+            # register: ETFs are not in the register, and delisted companies
+            # are exactly what a backtest must not lose (survivorship bias).
             rows = await session.execute(
-                select(StockMaster.symbol)
-                .where(StockMaster.is_current.is_(True))
-                .order_by(StockMaster.symbol)
+                select(StockMaster.symbol).where(StockMaster.is_current.is_(True))
             )
-            symbols = [r[0] for r in rows.all()]
+            traded = await session.execute(
+                select(DailyPrice.symbol)
+                .where(DailyPrice.trading_date >= start, DailyPrice.trading_date <= end)
+                .distinct()
+            )
+            symbols = sorted({r[0] for r in rows.all()} | {r[0] for r in traded.all()})
         if not symbols:
             print("no symbols in the security master; run `ingest master` first", file=sys.stderr)
             return 2

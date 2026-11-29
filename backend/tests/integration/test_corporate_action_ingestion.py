@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import itertools
 from datetime import date, timedelta
+from decimal import Decimal
 
 import pytest
 from sqlalchemy import func, select
@@ -30,6 +31,7 @@ from app.models.market import (
     CorporateAction,
     CorporateActionCoverage,
     CorporateActionType,
+    DailyPrice,
     StockMaster,
 )
 from app.models.ops import RawIngestion, Transport
@@ -208,6 +210,37 @@ class TestCoverageIsRecordedForWhatWasSearched:
             [str(CorporateActionType.CASH_DIVIDEND), str(CorporateActionType.EX_RIGHTS_REFERENCE)]
         )
         assert str(CorporateActionType.STOCK_DIVIDEND) not in row.action_types
+
+    async def test_a_traded_symbol_outside_the_register_is_covered_too(
+        self, session, registry, seeded_corporate_action_sources, master
+    ):
+        """ETFs are not in the company register (t187ap03_L), and neither are
+        companies that delisted before it was first fetched. A whole-market
+        ex-rights table searched them all the same; a symbol with a price in
+        the window is recorded as searched, or every panel that holds an ETF
+        is refused adjustment."""
+        session.add(
+            DailyPrice(
+                symbol="00690",
+                market="TWSE",
+                trading_date=date(2026, 7, 1),
+                open=Decimal("80"),
+                high=Decimal("80"),
+                low=Decimal("80"),
+                close=Decimal("80"),
+                volume=1,
+                source="TWSE",
+            )
+        )
+        await session.commit()
+        await _ingest(session, registry, "TWSE_EXRIGHT_RESULTS")
+        row = (
+            await session.execute(
+                select(CorporateActionCoverage).where(CorporateActionCoverage.symbol == "00690")
+            )
+        ).scalar_one_or_none()
+        assert row is not None
+        assert row.covered_from <= date(2026, 7, 1) <= row.covered_to
 
     async def test_one_source_alone_is_not_enough_to_adjust(
         self, session, registry, seeded_corporate_action_sources, master

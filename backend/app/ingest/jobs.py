@@ -361,7 +361,11 @@ async def ingest_corporate_actions(
         # something for. A symbol that paid no dividend and a symbol nobody
         # looked at are the same empty set in `corporate_actions`; this is where
         # they stop being the same.
-        universe = [symbol] if symbol else await _known_symbols(session, provider.market)
+        universe = (
+            [symbol]
+            if symbol
+            else await _known_symbols(session, provider.market, window[0], window[1])
+        )
         for sym in universe:
             await coverage.record(
                 symbol=sym,
@@ -428,21 +432,41 @@ def _merge(outcomes: list[IngestionOutcome], *, source: str) -> IngestionOutcome
     return total
 
 
-async def _known_symbols(session: AsyncSession, market: str) -> list[str]:
-    """Every symbol the master has ever carried, current or not.
+async def _known_symbols(
+    session: AsyncSession, market: str, start: date | None = None, end: date | None = None
+) -> list[str]:
+    """Every symbol the master has ever carried, plus every symbol that traded
+    in the window.
 
     Not just the currently listed ones. A full-market endpoint searched the
     delisted symbols too, and they are precisely the ones a backtest must be
     able to adjust — a universe restricted to survivors is where survivorship
     bias comes from.
+
+    The master alone is not enough for that. It is the company register
+    (t187ap03_L), so it has no ETFs, and it only knows companies listed since
+    it was first fetched. A symbol with a daily price in the window was a
+    listed TWSE security in it, and a whole-market ex-rights table for that
+    window searched it. Measured 2026-11-29: 1,100 symbols in the master
+    against 1,404 with 2026 prices alone, so a price panel over any real
+    window was refused adjustment on symbols nobody had recorded as searched.
     """
     rows = await session.execute(
-        select(StockMaster.symbol)
-        .where(StockMaster.market == market)
-        .distinct()
-        .order_by(StockMaster.symbol)
+        select(StockMaster.symbol).where(StockMaster.market == market).distinct()
     )
-    return [r[0] for r in rows.all()]
+    symbols = {r[0] for r in rows.all()}
+    if start is not None and end is not None:
+        traded = await session.execute(
+            select(DailyPrice.symbol)
+            .where(
+                DailyPrice.market == market,
+                DailyPrice.trading_date >= start,
+                DailyPrice.trading_date <= end,
+            )
+            .distinct()
+        )
+        symbols.update(r[0] for r in traded.all())
+    return sorted(symbols)
 
 
 # ------------------------------------------------------------ derived state
