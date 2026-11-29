@@ -105,6 +105,10 @@ EXPECTED_FIELDS: dict[CorporateActionType, frozenset[str]] = {
     # only cancel shares. So the ratio is required and the cash is not.
     CorporateActionType.CAPITAL_REDUCTION: frozenset({"split_ratio"}),
     CorporateActionType.PAR_VALUE_CHANGE: frozenset({"split_ratio"}),
+    # The exchange's own before and after prices *are* the record (ADR-032).
+    CorporateActionType.EX_RIGHTS_REFERENCE: frozenset(
+        {"reference_price_before", "reference_price_after"}
+    ),
 }
 
 

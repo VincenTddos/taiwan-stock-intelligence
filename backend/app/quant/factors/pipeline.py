@@ -67,7 +67,13 @@ def _residualise(values: pl.Series, control: pl.Series) -> pl.Series:
     coefficients, *_ = np.linalg.lstsq(design, y[mask], rcond=None)
     residual = np.full_like(y, np.nan)
     residual[mask] = y[mask] - design @ coefficients
-    return pl.Series(values.name or "v", residual)
+    # null, not NaN, for the rows that could not be residualised. polars treats
+    # NaN as a number: one NaN made the cross-section's mean and standard
+    # deviation NaN, so every symbol's z-score was NaN and the factor had no
+    # observations at all. Measured 2026-11-29 on ten years of real data, where
+    # ETFs and companies outside the register have no market cap — momentum_12_1
+    # and momentum_6_1 (size-neutralised) came back with 0 dated ICs.
+    return pl.Series(values.name or "v", residual, nan_to_null=True)
 
 
 def standardise(values: pl.Series, method: Standardisation, sectors: pl.Series | None) -> pl.Series:

@@ -296,6 +296,10 @@ class TestReconciliationAgainstTWSE:
         svc = AdjustmentService(session)
         checked = 0
         for n, rec in enumerate(records):
+            # 息 rows only: 權 / 權息 rows carry no dividend to compute from —
+            # their factor *is* the published ratio (test_reference_adjustment).
+            if rec["action_type"] is not CorporateActionType.CASH_DIVIDEND:
+                continue
             if rec.get("reference_price_after") is None:
                 continue
             day = svc.compute_day_factor(

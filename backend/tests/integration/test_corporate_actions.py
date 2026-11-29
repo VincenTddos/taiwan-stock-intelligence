@@ -345,9 +345,9 @@ class TestResultsParser:
 
     def test_cash_dividends_carry_both_reference_prices(self):
         records, _ = parse_results(_fixture("twt49u_2026.json"))
-        assert records
-        for r in records:
-            assert r["action_type"] is CorporateActionType.CASH_DIVIDEND
+        cash = [r for r in records if r["action_type"] is CorporateActionType.CASH_DIVIDEND]
+        assert cash
+        for r in cash:
             assert r["reference_price_before"] > 0
             assert r["reference_price_after"] > 0
             assert r["cash_dividend"] > 0
@@ -358,20 +358,33 @@ class TestResultsParser:
         within one tick means we read the right columns."""
         records, _ = parse_results(_fixture("twt49u_2026.json"))
         for r in records:
+            if r["action_type"] is not CorporateActionType.CASH_DIVIDEND:
+                continue
             implied = r["reference_price_before"] - r["cash_dividend"]
             assert abs(implied - r["reference_price_after"]) < Decimal("0.06"), (
                 f"{r['symbol']}: {r['reference_price_before']} - {r['cash_dividend']} "
                 f"!= {r['reference_price_after']}"
             )
 
-    def test_a_combined_event_is_refused_rather_than_split(self):
+    def test_a_combined_event_is_kept_as_its_price_effect_never_split(self):
         """`權` and `權息` publish one number covering a share ratio, a
         subscription, or both. Guessing a decomposition would put a fabricated
-        ratio into the adjustment chain, so those rows are reported as
-        undecomposable instead."""
-        records, errors = parse_results(_fixture("twt49u_2026.json"))
-        undecomposable = [e for e in errors if e.get("kind") == "undecomposable"]
-        assert undecomposable, "the fixture no longer contains a 權 or 權息 row"
+        ratio into the adjustment chain. ADR-032: those rows become
+        EX_RIGHTS_REFERENCE — the exchange's own before and after prices, and
+        nothing inferred from them."""
+        payload = _fixture("twt49u_2026.json")
+        kind_at = payload["fields"].index("權/息")
+        combined_rows = [row for row in payload["data"] if row[kind_at].strip() in ("權", "權息")]
+        assert combined_rows, "the fixture no longer contains a 權 or 權息 row"
+
+        records, errors = parse_results(payload)
+        assert not errors
+        refs = [r for r in records if r["action_type"] is CorporateActionType.EX_RIGHTS_REFERENCE]
+        assert len(refs) == len(combined_rows)
+        for r in refs:
+            assert r["reference_price_before"] > 0 and r["reference_price_after"] > 0
+            assert "stock_dividend" not in r and "subscription_ratio" not in r
+            assert "cash_dividend" not in r
         assert not any(r["action_type"] is CorporateActionType.STOCK_DIVIDEND for r in records)
 
     def test_a_failed_request_is_not_an_empty_quarter(self):
@@ -411,11 +424,16 @@ class TestReductionParser:
 
 class TestSourcesDeclareOnlyWhatTheyCanSee:
     def test_the_results_table_does_not_claim_stock_dividends(self):
-        """It lists `權` rows it cannot quantify. Claiming coverage from that
-        would let the adjustment guard pass on a symbol whose stock dividends
-        were never actually resolved."""
+        """It lists `權` rows it cannot decompose, so it never claims to have
+        *seen* a stock dividend or a rights issue as such. What it claims is the
+        price effect of every ex-rights event (ADR-032), which the coverage
+        guard accepts in their place for adjustment."""
         assert CorporateActionType.STOCK_DIVIDEND not in TWSEResultsProvider.supported_actions
-        assert TWSEResultsProvider.supported_actions == {CorporateActionType.CASH_DIVIDEND}
+        assert CorporateActionType.RIGHTS_ISSUE not in TWSEResultsProvider.supported_actions
+        assert TWSEResultsProvider.supported_actions == {
+            CorporateActionType.CASH_DIVIDEND,
+            CorporateActionType.EX_RIGHTS_REFERENCE,
+        }
 
     def test_together_they_cover_everything_the_adjustment_needs(self):
         combined: set[CorporateActionType] = set()

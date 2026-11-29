@@ -40,6 +40,21 @@ basis points. Capital reductions are the single exception, deliberately: their
 economics are two unknowns behind one observable, so the published price effect
 is the only honest source and is used directly.
 
+**An ex-rights event known only by its published prices uses them (ADR-032).**
+TWT49U lists every 權 / 權息 event with the exchange's before and after prices
+but one combined 權值+息值, so it cannot say whether the event was a stock
+dividend or a rights issue. Its price effect is nevertheless exactly
+`after / before`, and that is the factor for such a day — cash included, since
+權息 is one figure. Where the same event is also known decomposed (the forecast
+table), the decomposition is computed as above and the published ratio goes
+back to being the check on it.
+
+**One event from two sources is one event.** The forecast and results tables
+can both store the same cash dividend; the natural key includes the source, so
+they do not collide in the table — and summing them would adjust for it twice.
+Rows of one kind that agree across sources count once; rows that disagree block
+the day.
+
 What this module will not do is guess. An event it cannot resolve — a rights
 issue whose subscription price the company has not published, a reduction with
 no reference prices, an ex-date with no prior close — is reported as unresolved
@@ -95,6 +110,19 @@ DILUTIVE = frozenset(
 )
 
 
+#: Everything a TWT49U 除權息 reference already prices in. A capital reduction is
+#: a separate event with its own published prices and stays outside.
+_INSIDE_THE_REFERENCE = frozenset(
+    {
+        CorporateActionType.CASH_DIVIDEND,
+        CorporateActionType.STOCK_DIVIDEND,
+        CorporateActionType.SPLIT,
+        CorporateActionType.REVERSE_SPLIT,
+        CorporateActionType.RIGHTS_ISSUE,
+    }
+)
+
+
 @dataclass(slots=True)
 class DayFactor:
     """One symbol's total price adjustment on one ex-date."""
@@ -108,6 +136,9 @@ class DayFactor:
     published: Decimal | None = None
     residual_bps: Decimal | None = None
     unresolved: list[str] = field(default_factory=list)
+    #: Set when the exchange's published ratio replaced a decomposition that
+    #: could not be resolved or did not reconcile — and why.
+    substituted: str | None = None
 
     @property
     def resolved(self) -> bool:
@@ -135,6 +166,7 @@ class DayFactor:
             ),
             "reconciled": self.reconciled,
             "unresolved": self.unresolved,
+            "substituted": self.substituted,
         }
 
 
@@ -154,6 +186,7 @@ class AdjustmentReport:
     unresolved: list[DayFactor]
     mismatched: list[DayFactor]
     rows_written: int
+    substituted: list[DayFactor] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -163,12 +196,66 @@ class AdjustmentReport:
             "events": self.events,
             "unresolved": [f.as_dict() for f in self.unresolved],
             "mismatched": [f.as_dict() for f in self.mismatched],
+            "substituted": [f.as_dict() for f in self.substituted],
             "rows_written": self.rows_written,
         }
 
 
 def _dec(value: object) -> Decimal | None:
     return value if isinstance(value, Decimal) else None
+
+
+#: The fields that say what an event *was*, per kind. Two sources reporting the
+#: same kind on the same day are the same event when these agree.
+_EVENT_TERMS: dict[CorporateActionType, tuple[str, ...]] = {
+    CorporateActionType.CASH_DIVIDEND: ("cash_dividend",),
+    CorporateActionType.STOCK_DIVIDEND: ("stock_dividend",),
+    CorporateActionType.SPLIT: ("split_ratio",),
+    CorporateActionType.REVERSE_SPLIT: ("split_ratio",),
+    CorporateActionType.RIGHTS_ISSUE: ("subscription_ratio", "subscription_price"),
+}
+
+
+def _one_source_per_kind(
+    actions: list[CorporateAction],
+) -> tuple[list[CorporateAction], list[CorporateAction], list[str]]:
+    """Keep one source's rows per kind; return (kept, duplicates, disagreements).
+
+    The natural key includes the source, so the forecast and the results table
+    can each hold the same cash dividend — and adding both would adjust for it
+    twice. 53 symbol-days were stored that way on 2026-11-29. Where the sources
+    agree on the terms, one is kept and the other carries a factor of 1. Where
+    they disagree, both are kept and the day is reported, because picking one
+    would be a guess.
+    """
+    by_kind: dict[str, dict[str, list[CorporateAction]]] = {}
+    for a in actions:
+        by_kind.setdefault(a.action_type, {}).setdefault(a.source, []).append(a)
+
+    kept: list[CorporateAction] = []
+    duplicates: list[CorporateAction] = []
+    disagreements: list[str] = []
+    for kind, per_source in by_kind.items():
+        terms = _EVENT_TERMS.get(CorporateActionType(kind))
+        if terms is None or len(per_source) == 1:
+            kept.extend(a for rows in per_source.values() for a in rows)
+            continue
+        signatures = {
+            source: tuple(tuple(getattr(a, t) for t in terms) for a in rows)
+            for source, rows in per_source.items()
+        }
+        if len(set(signatures.values())) > 1:
+            first = next(iter(per_source.values()))[0]
+            disagreements.append(
+                f"{kind} on {first.ex_date}: sources disagree on its terms "
+                f"({', '.join(f'{s}={v}' for s, v in sorted(signatures.items()))})"
+            )
+            kept.extend(a for rows in per_source.values() for a in rows)
+            continue
+        primary, *others = sorted(per_source)
+        kept.extend(per_source[primary])
+        duplicates.extend(a for s in others for a in per_source[s])
+    return kept, duplicates, disagreements
 
 
 def _positive_ref(actions: list[CorporateAction], attr: str) -> Decimal | None:
@@ -245,7 +332,48 @@ class AdjustmentService:
         exchange itself put into the formula, and using it removes a whole class
         of disagreement that is really about which close was used rather than
         about the adjustment.
+
+        Where the event has gone ex and the exchange published its after-the-fact
+        reference (EX_RIGHTS_REFERENCE), a decomposition that cannot be resolved
+        or that disagrees with it beyond tolerance is replaced by the published
+        ratio, and the substitution is recorded (ADR-032). Measured 2026-11-29:
+        the forecast snapshot still lacked the subscription price for three
+        rights issues long after they went ex, and gave 2614 a stock ratio whose
+        factor missed the exchange's by 734 bps. The forecast describes an event
+        before it happens; the reference is what the exchange computed when it
+        did.
         """
+        day = self._compute_day_factor(actions, prior_close=prior_close, use_reference=False)
+        has_reference = any(
+            a.action_type == CorporateActionType.EX_RIGHTS_REFERENCE for a in actions
+        )
+        if not has_reference or (day.resolved and day.reconciled is not False):
+            return day
+
+        reason = (
+            "; ".join(day.unresolved)
+            if not day.resolved
+            else f"decomposition missed the exchange's ratio by {day.residual_bps:.1f} bps"
+        )
+        fallback = self._compute_day_factor(actions, prior_close=prior_close, use_reference=True)
+        if not fallback.resolved:
+            return day
+        fallback.substituted = f"exchange reference used instead of the decomposition: {reason}"
+        log.info(
+            "adjustment_reference_substituted",
+            symbol=fallback.symbol,
+            ex_date=str(fallback.ex_date),
+            reason=reason,
+        )
+        return fallback
+
+    def _compute_day_factor(
+        self,
+        actions: list[CorporateAction],
+        *,
+        prior_close: Decimal | None,
+        use_reference: bool,
+    ) -> DayFactor:
         day = DayFactor(symbol=actions[0].symbol, ex_date=actions[0].ex_date)
 
         published_before = _positive_ref(actions, "reference_price_before")
@@ -263,12 +391,32 @@ class AdjustmentService:
         sub_price = ZERO
         by_kind: dict[CorporateActionType, list[CorporateAction]] = {}
 
-        for a in actions:
+        # One event reported by two sources is still one event. The forecast and
+        # results tables both carry cash dividends, and summing them would
+        # adjust for the dividend twice.
+        chosen, duplicates, disagreements = _one_source_per_kind(actions)
+        day.unresolved.extend(disagreements)
+
+        kinds = {CorporateActionType(a.action_type) for a in chosen}
+        references = [a for a in chosen if a.action_type == CorporateActionType.EX_RIGHTS_REFERENCE]
+        decomposed = bool(kinds & (DILUTIVE | {CorporateActionType.RIGHTS_ISSUE}))
+        # ADR-032: where the exchange's published before/after prices are the
+        # only statement of an ex-rights event, they carry the whole 除權/除權息
+        # effect — cash included, since 權息 is one combined figure. Where the
+        # event is also known decomposed (the forecast table), the components
+        # are computed as always and the reference becomes the check on them.
+        reference_mode = bool(references) and (use_reference or not decomposed)
+
+        for a in chosen:
             kind = CorporateActionType(a.action_type)
             by_kind.setdefault(kind, []).append(a)
 
+            if reference_mode and kind in _INSIDE_THE_REFERENCE:
+                # Already inside the published ratio; carries a factor of 1.
+                continue
             if kind is CorporateActionType.CASH_DIVIDEND:
-                cash += _dec(a.cash_dividend) or ZERO
+                if not reference_mode:
+                    cash += _dec(a.cash_dividend) or ZERO
             elif kind is CorporateActionType.STOCK_DIVIDEND:
                 stock += _dec(a.stock_dividend) or ZERO
             elif kind in (CorporateActionType.SPLIT, CorporateActionType.REVERSE_SPLIT):
@@ -303,6 +451,22 @@ class AdjustmentService:
         rights_factor = ONE
         dilution_factor = ONE
         reduction_factor = ONE
+        reference_factor = ONE
+
+        if reference_mode:
+            ratios: set[Decimal] = set()
+            for a in references:
+                ref_before = _dec(a.reference_price_before)
+                ref_after = _dec(a.reference_price_after)
+                if ref_before and ref_after and ref_before > 0 and ref_after > 0:
+                    ratios.add(ref_after / ref_before)
+            if len(ratios) != 1:
+                day.unresolved.append(
+                    f"ex-rights reference prices on {day.ex_date} are missing or disagree "
+                    f"across sources ({len(ratios)} distinct ratios)"
+                )
+            else:
+                reference_factor = ratios.pop()
 
         if not day.unresolved:
             p = base if base is not None else ONE
@@ -339,7 +503,9 @@ class AdjustmentService:
         if day.unresolved:
             return day
 
-        day.factor = cash_factor * rights_factor * dilution_factor * reduction_factor
+        day.factor = (
+            cash_factor * rights_factor * dilution_factor * reduction_factor * reference_factor
+        )
         if not (MIN_FACTOR <= day.factor <= MAX_FACTOR):
             day.unresolved.append(
                 f"implied factor {day.factor:.6f} is outside [{MIN_FACTOR}, {MAX_FACTOR}]"
@@ -355,6 +521,10 @@ class AdjustmentService:
             ([a for k in DILUTIVE for a in by_kind.get(k, [])], dilution_factor),
             (by_kind.get(CorporateActionType.CAPITAL_REDUCTION, []), reduction_factor),
             (by_kind.get(CorporateActionType.PAR_VALUE_CHANGE, []), ONE),
+            (references, reference_factor),
+            # The same event from a second source carries nothing; its twin
+            # already does.
+            (duplicates, ONE),
         ]
         for rows, share in assigned:
             for n, row in enumerate(rows):
@@ -472,6 +642,7 @@ class AdjustmentService:
             unresolved=[f for f in factors if not f.resolved],
             mismatched=[f for f in factors if f.reconciled is False],
             rows_written=rows_written,
+            substituted=[f for f in factors if f.substituted],
         )
         log.info(
             "adjustment_applied",

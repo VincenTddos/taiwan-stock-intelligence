@@ -79,6 +79,18 @@ REQUIRED_FOR_ADJUSTMENT: dict[str, frozenset[CorporateActionType]] = {
 }
 
 
+#: Requirements a source satisfies by listing every ex-rights event with the
+#: exchange's own reference prices (EX_RIGHTS_REFERENCE), without decomposing
+#: them. Whether a 除權 was a stock dividend or a rights issue, it appears in
+#: that list, and its price effect is the published ratio — which is all an
+#: adjustment needs. Verified 2026-11-29: every stock dividend and rights issue
+#: in the 2026-08-17 forecast snapshot that had gone ex by 2026-08-20 (8 events,
+#: 3 of them rights issues) is a 權 or 權息 row in TWT49U. ADR-032.
+COVERED_BY_REFERENCE: frozenset[str] = frozenset(
+    {str(CorporateActionType.STOCK_DIVIDEND), str(CorporateActionType.RIGHTS_ISSUE)}
+)
+
+
 def required_action_types(market: str) -> frozenset[CorporateActionType]:
     """The coverage a market's symbols must have. Unknown markets get the strict set."""
     return REQUIRED_FOR_ADJUSTMENT.get(market, PRICE_AFFECTING)
@@ -225,7 +237,15 @@ class CorporateActionCoverageService:
             never_searched: set[str] = set()
             short: dict[str, tuple[date, date]] = {}
             for action_type in needed:
-                relevant = [r for r in rows if action_type in r.action_types]
+                relevant = [
+                    r
+                    for r in rows
+                    if action_type in r.action_types
+                    or (
+                        action_type in COVERED_BY_REFERENCE
+                        and str(CorporateActionType.EX_RIGHTS_REFERENCE) in r.action_types
+                    )
+                ]
                 if not relevant:
                     never_searched.add(action_type)
                     continue
@@ -302,6 +322,7 @@ class CorporateActionCoverageService:
 
 
 __all__ = [
+    "COVERED_BY_REFERENCE",
     "PRICE_AFFECTING",
     "REQUIRED_FOR_ADJUSTMENT",
     "AdjustmentNotPermitted",

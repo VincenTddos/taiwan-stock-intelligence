@@ -79,6 +79,12 @@ class CorporateActionType(StrEnum):
     RIGHTS_ISSUE = "RIGHTS_ISSUE"
     CAPITAL_REDUCTION = "CAPITAL_REDUCTION"
     PAR_VALUE_CHANGE = "PAR_VALUE_CHANGE"
+    #: An ex-rights event (除權 / 除權息) the exchange published a reference
+    #: price for but in a form that cannot be split into stock dividend versus
+    #: rights issue (TWT49U's 權值+息值 is one combined figure). It carries the
+    #: exchange's before and after prices, and its price effect is exactly their
+    #: ratio — ADR-032.
+    EX_RIGHTS_REFERENCE = "EX_RIGHTS_REFERENCE"
 
 
 # --------------------------------------------------------------------------
@@ -419,7 +425,7 @@ class CorporateAction(Base):
         ),
         CheckConstraint(
             "action_type IN ('CASH_DIVIDEND','STOCK_DIVIDEND','SPLIT','REVERSE_SPLIT',"
-            "'RIGHTS_ISSUE','CAPITAL_REDUCTION','PAR_VALUE_CHANGE')",
+            "'RIGHTS_ISSUE','CAPITAL_REDUCTION','PAR_VALUE_CHANGE','EX_RIGHTS_REFERENCE')",
             name="action_type_allowed",
         ),
         CheckConstraint("factor > 0", name="factor_positive"),
