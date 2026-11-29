@@ -9,6 +9,8 @@ machine that can actually reach the exchange.
     python -m scripts.ingest daily
     python -m scripts.ingest backfill --dataset institutional_flow \\
         --from 2019-01-01 --to 2026-08-15
+    python -m scripts.ingest backfill --dataset daily_prices --observe-calendar \\
+        --from 2016-01-01 --to 2025-12-31
     python -m scripts.ingest corporate-actions --from 2019-01-01 --to 2026-12-31
     python -m scripts.ingest adjust --from 2019-01-01 --to 2026-08-19 --symbol 2330
 """
@@ -157,7 +159,23 @@ async def run_daily(trading_date: date | None) -> int:
     return exit_code
 
 
-async def run_backfill(dataset: str, start: date, end: date, symbol: str | None) -> int:
+async def run_backfill(
+    dataset: str,
+    start: date,
+    end: date,
+    symbol: str | None,
+    observe_calendar: bool = False,
+) -> int:
+    if observe_calendar and (dataset != "daily_prices" or symbol is not None):
+        # Only the dated whole-market quotes answer "was the market open": one
+        # symbol's silence says nothing about the market, and T86 is not the
+        # exchange's statement of which sessions happened.
+        print(
+            "--observe-calendar needs --dataset daily_prices for the whole market",
+            file=sys.stderr,
+        )
+        return 2
+
     settings = get_settings()
     registry = ProviderRegistry(settings)
 
@@ -166,6 +184,10 @@ async def run_backfill(dataset: str, start: date, end: date, symbol: str | None)
         svc = BackfillService(session)
 
         job_key = f"{dataset}:{symbol or 'ALL'}:{start}:{end}"
+        if observe_calendar:
+            # A different plan (Mon-Sat, not calendar trading days), so a
+            # different checkpoint: never resume one plan with the other.
+            job_key += ":observed"
         checkpoint = await svc.get_or_create(
             job_key=job_key,
             dataset=dataset,
@@ -198,7 +220,13 @@ async def run_backfill(dataset: str, start: date, end: date, symbol: str | None)
             )
 
         print(f"BACKFILL {job_key}\n  resuming from {checkpoint.cursor}")
-        progress = await svc.run(checkpoint, provider, fetch=fetch, on_progress=show)
+        progress = await svc.run(
+            checkpoint,
+            provider,
+            fetch=fetch,
+            observe_calendar=observe_calendar,
+            on_progress=show,
+        )
         print()
         print(progress.render())
 
@@ -335,6 +363,12 @@ def main() -> int:
     p_bf.add_argument("--from", required=True, type=_date, dest="start")
     p_bf.add_argument("--to", required=True, type=_date, dest="end")
     p_bf.add_argument("--symbol", default=None)
+    p_bf.add_argument(
+        "--observe-calendar",
+        action="store_true",
+        help="establish the trading calendar from the exchange's own dated quotes "
+        "while backfilling (years the holiday schedule no longer covers; ADR-031)",
+    )
 
     p_ca = sub.add_parser("corporate-actions", help="ingest corporate actions, record coverage")
     p_ca.add_argument("--from", required=True, type=_date, dest="start")
@@ -365,7 +399,7 @@ def main() -> int:
     elif args.command == "adjust":
         coro = run_adjust(args.start, args.end, args.symbol, args.force)
     else:
-        coro = run_backfill(args.dataset, args.start, args.end, args.symbol)
+        coro = run_backfill(args.dataset, args.start, args.end, args.symbol, args.observe_calendar)
 
     async def _run() -> int:
         # Dispose inside the same event loop. A second `asyncio.run` for

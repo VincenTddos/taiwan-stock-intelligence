@@ -69,6 +69,12 @@ FIXTURES: dict[str, tuple[str, str]] = {
     "institutional_flow": ("t86_20260814.json", f"{twse.RWD_BASE}/fund/T86"),
 }
 
+# Dated whole-market closing quotes (RWD MI_INDEX, ALLBUT0999), recorded
+# verbatim: 2026-08-14 (the same session as the other fixtures), 2026-08-15 (a
+# Saturday: the exchange's "no data" answer) and 2018-03-31 (a Saturday make-up
+# session the market really traded — ADR-031).
+DATED_QUOTES_FIXTURE = "mi_index_allbut0999_{day:%Y%m%d}.json"
+
 # The symbol and month the historical fixture actually covers.
 REPLAY_HISTORY_SYMBOL = "2330"
 REPLAY_HISTORY_MONTH = date(2026, 7, 1)
@@ -109,7 +115,9 @@ class ReplayProvider(BaseMarketDataProvider):
                 f"no recording for dataset '{dataset}'",
                 source=self.code,
             ) from exc
+        return self._load_file(filename, endpoint, dataset)
 
+    def _load_file(self, filename: str, endpoint: str, dataset: str) -> tuple[Any, SourceMetadata]:
         path = self.fixture_dir / filename
         if not path.is_file():
             raise ProviderError(
@@ -197,16 +205,28 @@ class ReplayProvider(BaseMarketDataProvider):
             meta.data_as_of = records[-1]["trading_date"] if records else None
             return ProviderResult(records, meta, errors, raw_payload=payload)
 
+        if trading_date is not None:
+            # Dated whole-market quotes, as the live provider fetches them. One
+            # recording per session; a date with no recording has no data,
+            # exactly as a closed session has none.
+            filename = DATED_QUOTES_FIXTURE.format(day=trading_date)
+            if not (self.fixture_dir / filename).is_file():
+                raise ProviderError(
+                    ProviderErrorKind.NO_DATA,
+                    f"no dated recording for {trading_date} ({filename})",
+                    source=self.code,
+                )
+            payload, meta = self._load_file(
+                filename, f"{twse.RWD_BASE}/afterTrading/MI_INDEX", "daily_prices"
+            )
+            records, errors = twse.parse_daily_quotes_by_date(payload, trading_date)
+            meta.data_as_of = trading_date
+            return ProviderResult(records, meta, errors, raw_payload=payload)
+
         payload, meta = self._load("daily_prices_snapshot")
         meta.dataset = "daily_prices"
         records, errors = twse.parse_stock_day_all(payload)
         meta.data_as_of = records[0]["trading_date"] if records else None
-        if trading_date is not None and meta.data_as_of != trading_date:
-            raise ProviderError(
-                ProviderErrorKind.NO_DATA,
-                f"recording is for {meta.data_as_of}, not {trading_date}",
-                source=self.code,
-            )
         return ProviderResult(records, meta, errors, raw_payload=payload)
 
     async def get_market_index(self, *, trading_date: date | None = None) -> ProviderResult:
