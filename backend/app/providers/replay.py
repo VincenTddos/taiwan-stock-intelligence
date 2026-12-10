@@ -75,6 +75,10 @@ FIXTURES: dict[str, tuple[str, str]] = {
 # session the market really traded — ADR-031).
 DATED_QUOTES_FIXTURE = "mi_index_allbut0999_{day:%Y%m%d}.json"
 
+# Dated index closes (RWD MI_INDEX, type=IND), recorded verbatim 2026-12-10 for
+# 2026-08-14 (267 indices) and 2016-01-04 (95).
+DATED_INDEX_FIXTURE = "mi_index_ind_{day:%Y%m%d}.json"
+
 # The symbol and month the historical fixture actually covers.
 REPLAY_HISTORY_SYMBOL = "2330"
 REPLAY_HISTORY_MONTH = date(2026, 7, 1)
@@ -230,15 +234,25 @@ class ReplayProvider(BaseMarketDataProvider):
         return ProviderResult(records, meta, errors, raw_payload=payload)
 
     async def get_market_index(self, *, trading_date: date | None = None) -> ProviderResult:
+        if trading_date is not None:
+            # Dated index closes, as the live provider fetches them.
+            filename = DATED_INDEX_FIXTURE.format(day=trading_date)
+            if not (self.fixture_dir / filename).is_file():
+                raise ProviderError(
+                    ProviderErrorKind.NO_DATA,
+                    f"no dated index recording for {trading_date} ({filename})",
+                    source=self.code,
+                )
+            payload, meta = self._load_file(
+                filename, f"{twse.RWD_BASE}/afterTrading/MI_INDEX", "index_quotes"
+            )
+            records, errors = twse.parse_index_quotes_by_date(payload, trading_date)
+            meta.data_as_of = trading_date
+            return ProviderResult(records, meta, errors, raw_payload=payload)
+
         payload, meta = self._load("index_quotes")
         records, errors = twse.parse_index_quotes(payload)
         meta.data_as_of = records[0]["trading_date"] if records else None
-        if trading_date is not None and meta.data_as_of != trading_date:
-            raise ProviderError(
-                ProviderErrorKind.NO_DATA,
-                f"recording is for {meta.data_as_of}, not {trading_date}",
-                source=self.code,
-            )
         return ProviderResult(records, meta, errors, raw_payload=payload)
 
     async def get_institutional_flow(self, *, trading_date: date) -> ProviderResult:

@@ -11,6 +11,8 @@ machine that can actually reach the exchange.
         --from 2019-01-01 --to 2026-08-15
     python -m scripts.ingest backfill --dataset daily_prices --observe-calendar \\
         --from 2016-01-01 --to 2025-12-31
+    python -m scripts.ingest backfill --dataset index_quotes \\
+        --from 2016-01-01 --to 2026-12-09
     python -m scripts.ingest corporate-actions --from 2019-01-01 --to 2026-12-31
     python -m scripts.ingest adjust --from 2019-01-01 --to 2026-08-19 --symbol 2330
 """
@@ -206,6 +208,10 @@ async def run_backfill(
 
             async def fetch(p: BaseMarketDataProvider, day: date):  # type: ignore[no-untyped-def]
                 return await p.get_daily_prices(trading_date=day, symbol=symbol)
+        elif dataset == "index_quotes":
+
+            async def fetch(p: BaseMarketDataProvider, day: date):  # type: ignore[no-untyped-def]
+                return await p.get_market_index(trading_date=day)
         else:
             print(f"no backfill strategy for dataset '{dataset}'", file=sys.stderr)
             return 2
@@ -371,7 +377,11 @@ def main() -> int:
     p_daily.add_argument("--date", type=_date, default=None, dest="trading_date")
 
     p_bf = sub.add_parser("backfill", help="resumable historical backfill")
-    p_bf.add_argument("--dataset", required=True, choices=["daily_prices", "institutional_flow"])
+    p_bf.add_argument(
+        "--dataset",
+        required=True,
+        choices=["daily_prices", "index_quotes", "institutional_flow"],
+    )
     p_bf.add_argument("--from", required=True, type=_date, dest="start")
     p_bf.add_argument("--to", required=True, type=_date, dest="end")
     p_bf.add_argument("--symbol", default=None)

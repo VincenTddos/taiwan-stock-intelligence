@@ -427,6 +427,90 @@ def parse_daily_quotes_by_date(
     return records, errors
 
 
+#: The name column of the dated index tables: price indices, then total-return.
+_INDEX_NAME_FIELDS = ("指數", "報酬指數")
+
+
+def parse_index_quotes_by_date(
+    payload: Any, trading_date: date
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Parse the dated index closes (RWD `MI_INDEX`, type=IND).
+
+    Six tables — price and total-return indices from the exchange, cross-market
+    and TWSE's index company — found by their columns, never by position. Each
+    row becomes exactly the record `parse_index_quotes` builds from the OpenAPI
+    snapshot, so a session's provenance is the only thing that says which
+    endpoint it came from. 2026-08-14 returns the same 267 indices the snapshot
+    does; 2016-01-04 returns 95, because the rest did not exist yet.
+    """
+    if not isinstance(payload, dict):
+        raise ProviderError(
+            ProviderErrorKind.SCHEMA_CHANGED,
+            f"MI_INDEX (dated, IND) should be an object, got {type(payload).__name__}",
+            source=MARKET,
+        )
+    stat = clean(payload.get("stat"))
+    if stat and stat.upper() != "OK":
+        raise ProviderError(ProviderErrorKind.NO_DATA, f"stat={stat}", source=MARKET)
+
+    answered = clean(payload.get("date"))
+    expected = f"{trading_date.year:04d}{trading_date.month:02d}{trading_date.day:02d}"
+    if answered != expected:
+        raise ProviderError(
+            ProviderErrorKind.SCHEMA_CHANGED,
+            f"MI_INDEX answered for date={answered!r}, requested {expected}",
+            source=MARKET,
+        )
+
+    tables = [
+        t
+        for t in payload.get("tables") or []
+        if isinstance(t, dict)
+        and (t.get("fields") or [None])[0] in _INDEX_NAME_FIELDS
+        and "收盤指數" in (t.get("fields") or [])
+    ]
+    if not tables:
+        raise ProviderError(
+            ProviderErrorKind.SCHEMA_CHANGED,
+            "MI_INDEX (IND) has no index table with a 收盤指數 column",
+            source=MARKET,
+        )
+
+    records: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+    for table in tables:
+        fields = list(table["fields"])
+        name_field = fields[0]
+        for raw in rows_to_dicts(fields, list(table.get("data") or [])):
+            try:
+                name = parse_name(raw.get(name_field)) or ""
+                if not name:
+                    raise ParseError(name_field, raw.get(name_field), "empty index name")
+                change, comparable = parse_change(
+                    raw.get("漲跌點數"), sign=_strip_tags(raw.get("漲跌(+/-)")), field="漲跌點數"
+                )
+                pct, _ = parse_change(raw.get("漲跌百分比(%)"), field="漲跌百分比(%)")
+                records.append(
+                    {
+                        "index_code": MARKET_INDEX_NAMES.get(name, name),
+                        "index_name": name,
+                        "market": MARKET,
+                        "index_type": "MARKET" if name in MARKET_INDEX_NAMES else "INDUSTRY",
+                        "trading_date": trading_date,
+                        "close": parse_decimal(
+                            raw.get("收盤指數"), field="收盤指數", allow_null=False
+                        ),
+                        "change": change,
+                        "change_pct": pct,
+                        "source": MARKET,
+                        "comparable": comparable,
+                    }
+                )
+            except ParseError as exc:
+                errors.append({"reason": str(exc), "raw": raw})
+    return records, errors
+
+
 def parse_index_quotes(payload: Any) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Parse `MI_INDEX`. The sign lives in `漲跌`, not in `漲跌點數`."""
     if not isinstance(payload, list):
@@ -582,6 +666,11 @@ T86_SELECT_TYPE = "ALLBUT0999"
 #: securities, the closing-quotes table of a 248 KB response.
 DAILY_QUOTES_TYPE = "ALLBUT0999"
 
+#: The index-only view of the same report. Measured 2026-12-10: 10 KB for
+#: 2016-01-04 (95 indices), 29 KB for 2026-08-14 (267), against 248 KB for the
+#: whole-market quotes.
+INDEX_QUOTES_TYPE = "IND"
+
 #: Floor on the spacing of requests to www.twse.com.tw. These dated endpoints
 #: are the ones a backfill calls thousands of times in a row, and the site
 #: blocks bulk callers; the OpenAPI snapshots are called a handful of times a
@@ -729,17 +818,25 @@ class TWSEProvider(BaseMarketDataProvider):
         return ProviderResult(records, meta, errors, raw_payload=payload)
 
     async def get_market_index(self, *, trading_date: date | None = None) -> ProviderResult:
+        # A named session: the dated index closes, the only historical path.
+        if trading_date is not None:
+            params = {
+                "date": f"{trading_date.year:04d}{trading_date.month:02d}{trading_date.day:02d}",
+                "type": INDEX_QUOTES_TYPE,
+                "response": "json",
+            }
+            payload, meta = await self._rwd.fetch_json(
+                "/afterTrading/MI_INDEX", dataset="index_quotes", params=params
+            )
+            records, errors = parse_index_quotes_by_date(payload, trading_date)
+            meta.data_as_of = trading_date
+            return ProviderResult(records, meta, errors, raw_payload=payload)
+
         payload, meta = await self._openapi.fetch_json(
             "/exchangeReport/MI_INDEX", dataset="index_quotes"
         )
         records, errors = parse_index_quotes(payload)
         meta.data_as_of = records[0]["trading_date"] if records else None
-        if trading_date is not None and meta.data_as_of != trading_date:
-            raise ProviderError(
-                ProviderErrorKind.NO_DATA,
-                f"snapshot is for {meta.data_as_of}, not the requested {trading_date}",
-                source=MARKET,
-            )
         return ProviderResult(records, meta, errors, raw_payload=payload)
 
     async def get_institutional_flow(self, *, trading_date: date) -> ProviderResult:
@@ -769,6 +866,7 @@ class TWSEProvider(BaseMarketDataProvider):
 
 __all__ = [
     "DAILY_QUOTES_TYPE",
+    "INDEX_QUOTES_TYPE",
     "INDUSTRY_NAMES",
     "MARKET_INDEX_NAMES",
     "OPENAPI_BASE",
@@ -779,6 +877,7 @@ __all__ = [
     "parse_daily_quotes_by_date",
     "parse_holiday_schedule",
     "parse_index_quotes",
+    "parse_index_quotes_by_date",
     "parse_institutional_flow",
     "parse_stock_day",
     "parse_stock_day_all",
